@@ -4,11 +4,25 @@
 //   node main.ts --check         verify the entry's required files are here
 //   node main.ts --summary       print a build report
 //
-// The solver (solver.mjs) is Herbert Kociemba's two-phase algorithm, written
-// from scratch. The search is budgeted by NODE COUNT, never by the wall
-// clock, so two runs on the same set answer byte for byte the same: each
-// cube gets an equal share of the node budget still unspent, so a hard cube
-// never starves the ones after it and an easy cube's leftover rolls on.
+// The search is Herbert Kociemba's two-phase algorithm, written from scratch
+// (solver.mjs) and ported to Rust (solver.wasm) for speed: same tables, same
+// search order, same node-count budgets, ~2x the node rate of the JS search.
+// Every cube is solved six ways — the three choices of phase-1 axis (U/D,
+// R/L, F/B, reached by whole-cube rotation) times the cube and its inverse
+// (NISS: a solution for the inverse cube, inverted, solves the original) —
+// and the shortest solution found is kept.
+//
+// The 10-cube set shares one fixed NODE budget (720,000,000 nodes, ~33 s on
+// 1 CPU here), spent in stages, and the choice of which cubes get the deep
+// rounds uses only each cube's own best length so far — never the clock,
+// never a practice-set identity — so two runs on the same set answer byte
+// for byte the same:
+//   round 1: every cube, 6 variants x 4,000,000 nodes;
+//   round 2a: cubes whose best is >= 18 moves, 6 variants x 10,000,000;
+//   round 2b: cubes still >= 20 moves, 6 variants x 18,000,000.
+// A round that would pass the cap gets the remainder split across its six
+// variants instead. If the WASM module cannot load, the entry falls back to
+// the plain JS search (one round, 6 variants, 250,000,000 nodes total).
 //
 // Input:  /input/<id>/cube.txt (or $MAKEFUN_INPUT_DIR), a 54-letter facelet
 //         string in Kociemba's order.
@@ -19,15 +33,27 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { moveName } from './cube.mjs';
-import { cubeFromFacelets, initTables, solveCube, tableStats } from './solver.mjs';
+import { cubeFromFacelets, initTables, solveCube } from './solver.mjs';
+import { AXES, rotateCube, mapMovesBack, inverseCube, invertMoves } from './rotate.mjs';
+import { initWasm, solveWasm } from './wasm-runner.mjs';
 
-// Total node budget for the whole set of 10 cubes. Calibrated so a full set
-// finishes in ~25 s on one CPU (the wall budget is 60 s), with the table
-// build on top of it; the count, not the clock, decides when to stop.
-const TOTAL_NODES = 250000000; // ~25M nodes per cube; ~25 s on 1 CPU here
+// Total node budget for the whole set (WASM engine). Calibrated so a full
+// set finishes in ~33 s on one CPU here (the wall budget is 60 s); the
+// count, not the clock, decides when to stop.
+const CAP_NODES = 720000000;
+const R1_PER_VARIANT = 4000000;
+const R2A_PER_VARIANT = 10000000;
+const R2B_PER_VARIANT = 18000000;
+const R2A_MIN_BEST = 18;
+const R2B_MIN_BEST = 20;
+// Fallback (JS engine) total node budget: ~24 s on 1 CPU here.
+const JS_TOTAL_NODES = 250000000;
 
 const REQUIRED_FILES = [
   'main.ts',
+  'solver.wasm',
+  'wasm-runner.mjs',
+  'rotate.mjs',
   'solver.mjs',
   'cube.mjs',
   'README.md',
@@ -36,6 +62,8 @@ const REQUIRED_FILES = [
 ];
 
 const HERE = fileURLToPath(new URL('.', import.meta.url));
+
+type SolverFn = (cube: any, budget: number) => { moves: number[]; nodes: number };
 
 function check() {
   let ok = true;
@@ -53,7 +81,7 @@ function check() {
 function summary() {
   let bytes = 0;
   let files = 0;
-  const walk = (dir) => {
+  const walk = (dir: string) => {
     for (const name of readdirSync(dir)) {
       const p = join(dir, name);
       const st = statSync(p);
@@ -65,11 +93,31 @@ function summary() {
     }
   };
   walk(HERE);
-  console.log('Rubik\'s Cube solver — Kociemba two-phase entry');
+  console.log('Rubik\'s Cube solver — Kociemba two-phase entry (WASM search)');
   console.log(`files: ${files}, bytes: ${bytes} (cap 1,048,576)`);
-  console.log(`node budget: ${TOTAL_NODES} for the set`);
-  console.log('solver: Kociemba two-phase, IDA* phase 1 + phase 2, node-budgeted');
+  console.log(`node budget: ${CAP_NODES} for the set (WASM), ${JS_TOTAL_NODES} (JS fallback)`);
+  console.log('solver: Kociemba two-phase, IDA* phase 1 + phase 2, node-budgeted; 3 axes x normal/inverse');
   console.log('entrypoint: main.ts (Node 22, zero dependencies, no network)');
+}
+
+// The six variants: three phase-1 axes times the cube and its inverse.
+// `make` maps the original cube to the variant's cube and back.
+function buildVariants() {
+  const variants: { name: string; make: (c: any) => { cube: any; unmap: (m: number[]) => number[] } }[] = [];
+  for (const ax of AXES) {
+    variants.push({
+      name: ax.name,
+      make: (c: any) => ({ cube: rotateCube(c, ax.rot), unmap: (m: number[]) => mapMovesBack(m, ax.rot) }),
+    });
+    variants.push({
+      name: ax.name + 'inv',
+      make: (c: any) => {
+        const rc = rotateCube(c, ax.rot);
+        return { cube: inverseCube(rc), unmap: (m: number[]) => mapMovesBack(invertMoves(m), ax.rot) };
+      },
+    });
+  }
+  return variants;
 }
 
 function main() {
@@ -85,21 +133,87 @@ function main() {
   const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-  initTables();
+  const variants = buildVariants();
+
+  // Engine: WASM when it loads, plain JS search otherwise.
+  let solve: SolverFn;
+  let wasm = true;
+  try {
+    initWasm();
+    solve = solveWasm;
+  } catch {
+    wasm = false;
+    initTables();
+    solve = (cube: any, budget: number) => solveCube(cube, budget, 1);
+  }
 
   const ids = readdirSync(inputDir).sort();
-  let remaining = TOTAL_NODES;
-  for (let i = 0; i < ids.length; i++) {
-    const id = ids[i];
+  const cubes = ids.map((id) => {
     const facelets = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8').trim();
     const cube = cubeFromFacelets(facelets);
     if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-    const share = Math.floor(remaining / (ids.length - i));
-    const { moves, nodes } = solveCube(cube, share);
-    remaining -= nodes;
-    mkdirSync(join(outputDir, id), { recursive: true });
-    writeFileSync(join(outputDir, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+    return { id, cube, best: null as number[] | null };
+  });
+
+  const writeOut = (c: { id: string; best: number[] | null }) => {
+    mkdirSync(join(outputDir, c.id), { recursive: true });
+    writeFileSync(join(outputDir, c.id, 'solution.txt'), (c.best ?? []).map(moveName).join(' ') + '\n');
+  };
+
+  if (!wasm) {
+    // JS fallback: one round, six variants, equal split of the total budget
+    // with rollover, exactly as the v4 JS experiments measured it.
+    let remaining = JS_TOTAL_NODES;
+    for (let i = 0; i < cubes.length; i++) {
+      const c = cubes[i];
+      const share = Math.floor(remaining / (cubes.length - i));
+      const perVariant = Math.floor(share / variants.length);
+      let used = 0;
+      for (const v of variants) {
+        const { cube: vc, unmap } = v.make(c.cube);
+        const r = solve(vc, perVariant);
+        used += r.nodes;
+        const mapped = unmap(r.moves);
+        if (c.best === null || mapped.length < c.best.length) c.best = mapped;
+      }
+      remaining -= used;
+      writeOut(c);
+    }
+    return;
   }
+
+  // WASM engine: staged plan under one global node cap.
+  let spent = 0;
+  const runRound = (c: { id: string; cube: any; best: number[] | null }, perVariant: number) => {
+    const room = CAP_NODES - spent;
+    if (room <= 0) return;
+    const pv = Math.floor(room / variants.length);
+    if (pv <= 0) return;
+    const budget = Math.min(perVariant, pv);
+    let used = 0;
+    for (const v of variants) {
+      const { cube: vc, unmap } = v.make(c.cube);
+      const r = solve(vc, budget);
+      used += r.nodes;
+      const mapped = unmap(r.moves);
+      if (c.best === null || mapped.length < c.best.length) c.best = mapped;
+    }
+    spent += used;
+  };
+
+  const byBestDesc = (a: { id: string; best: number[] | null }, b: { id: string; best: number[] | null }) =>
+    (b.best?.length ?? 0) - (a.best?.length ?? 0) || (a.id < b.id ? -1 : 1);
+
+  for (const c of cubes) runRound(c, R1_PER_VARIANT);
+  for (const c of cubes) writeOut(c);
+  for (const c of cubes.filter((c) => (c.best?.length ?? 0) >= R2A_MIN_BEST).sort(byBestDesc)) {
+    runRound(c, R2A_PER_VARIANT);
+  }
+  for (const c of cubes) writeOut(c);
+  for (const c of cubes.filter((c) => (c.best?.length ?? 0) >= R2B_MIN_BEST).sort(byBestDesc)) {
+    runRound(c, R2B_PER_VARIANT);
+  }
+  for (const c of cubes) writeOut(c);
 }
 
 main();

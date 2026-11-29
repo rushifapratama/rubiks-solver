@@ -1,13 +1,14 @@
-# Rubik's Cube Solver — Kociemba Two-Phase
+# Rubik's Cube Solver — Kociemba Two-Phase (WASM)
 
 [![competition](https://make.fun/badge/rubiks-cube-solver-01-run-20261129.svg)](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129)
 [![rank](https://make.fun/badge/rubiks-cube-solver-01-run-20261129/rushifapratama/rubiks-solver/rank.svg)](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129)
 [![reward](https://make.fun/badge/rubiks-cube-solver-01-run-20261129/rushifapratama/rubiks-solver/reward.svg)](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129)
 
-A solver for the 3x3x3 Rubik's Cube, written from scratch in plain Node.js
-(zero dependencies, no network) for the Make Fun bounty
-[rubiks-cube-solver-01-run-20261129](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129)
-($175, entries close 2 December 2026, results 9 December 2026).
+A solver for the 3x3x3 Rubik's Cube, written from scratch for the Make Fun
+bounty [rubiks-cube-solver-01-run-20261129](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129)
+($175, entries close 2 December 2026, results 9 December 2026). Zero
+dependencies, no network; the search runs as WebAssembly loaded with Node
+built-ins only (`fs` + `WebAssembly`).
 
 ## How it works
 
@@ -21,19 +22,38 @@ Herbert Kociemba's two-phase algorithm, implemented from scratch:
   phase 1 solved (U, U2, U', D, D2, D', R2, L2, F2, B2).
 - **Pruning tables** — the key to speed is not the single-coordinate
   distances (a random cube reads 4–5 but needs 11 moves to phase 1) but the
-  *combined* tables: slice×twist (495×2187) and slice×flip (495×2048) for
-  phase 1, corner×slice and edge×slice (40320×24 each) for phase 2. They
-  are built by breadth-first search at startup in ~0.6 s.
-- **Work budget, not wall clock** — the whole 10-cube set shares one fixed
-  node budget (140,000,000 nodes); each cube gets an equal share of what is
-  still unspent, so a hard cube never starves the ones after it and an easy
-  cube's leftover rolls on. Nothing reads the clock, a file outside
+  *combined* tables: slice×twist (495×2187), slice×flip (495×2048) and
+  twist×flip (2187×2048) for phase 1, corner×slice and edge×slice
+  (40320×24 each) for phase 2. They are built by breadth-first search at
+  startup in ~0.8 s.
+- **Six ways to solve each cube** — the search runs once per phase-1 axis
+  (U/D, R/L, F/B, reached by a whole-cube rotation) times the cube and its
+  inverse (NISS: a solution for the inverse cube, inverted, solves the
+  original), and the shortest of the six is kept. Different axes find
+  genuinely different solutions: on the practice set the R/L axis finds a
+  16-move solution one cube's U/D search misses, and the F/B axis a 15-move
+  one another's misses.
+- **WASM search** — `solver.wasm` is a faithful Rust port of `solver.mjs`
+  (same tables, same search order, same node counts), so identical budgets
+  give identical solutions at ~2x the node rate (~22M nodes/s vs ~10M).
+  The Rust source is shipped as `rust/solver.rs`; the `.wasm` (40 KB) is
+  built from it with `rustc -O` for `wasm32-unknown-unknown`.
+- **Staged node budget, not wall clock** — the whole 10-cube set shares one
+  fixed budget of 720,000,000 nodes, spent in stages: round 1 gives every
+  cube 6 variants x 4,000,000 nodes; round 2a gives cubes whose best is
+  >= 18 moves 6 x 10,000,000; round 2b gives cubes still >= 20 moves
+  6 x 18,000,000. Which cubes get the deep rounds depends only on each
+  cube's own best length so far. Nothing reads the clock, a file outside
   `/bot`, `/input`, `/output` or `/tmp`, or the environment, so two runs on
-  the same set answer byte for byte the same.
+  the same set answer byte for byte the same. If the WASM module cannot
+  load, the entry falls back to the plain JS search (one round, six
+  variants, 250,000,000 nodes total).
 
 `cube.mjs` is the kit's own cubie model and move definitions (the interface
 to the generator/checker); every coordinate, move table, pruning table and
-line of search code in `solver.mjs` is written fresh for this entry.
+line of search code in `solver.mjs` is written fresh for this entry, and
+the rotation/inverse machinery in `rotate.mjs` is derived from the same
+cubie model.
 
 ## Run it
 
@@ -51,26 +71,29 @@ half-turn metric (U, U2, U' each count one move).
 ## Validation
 
 Practice set (10 cubes, 16–18-move scrambles, par 14–16), scored with the
-kit's own scorer:
+kit's own scorer (`grade-local`, official harness):
 
 | cube | scramble | par | solved in | points |
 |------|----------|-----|-----------|--------|
 | i001 | 16 | 14 | 16 | 812,500 |
-| i002 | 17 | 15 | 21 | 608,163 |
-| i003 | 16 | 14 | 20 | 592,000 |
-| i004 | 16 | 14 | 21 | 555,556 |
-| i005 | 18 | 16 | 19 | 767,313 |
-| i006 | 16 | 14 | 20 | 592,000 |
-| i007 | 16 | 14 | 20 | 592,000 |
+| i002 | 17 | 15 | 17 | 822,837 |
+| i003 | 16 | 14 | 16 | 812,500 |
+| i004 | 16 | 14 | 15 | 896,889 |
+| i005 | 18 | 16 | 17 | 908,651 |
+| i006 | 16 | 14 | 19 | 634,349 |
+| i007 | 16 | 14 | 19 | 634,349 |
 | i008 | 17 | 15 | 19 | 698,615 |
 | i009 | 18 | 16 | 20 | 712,000 |
-| i010 | 17 | 15 | 20 | 650,000 |
+| i010 | 17 | 15 | 17 | 822,837 |
 
-**Practice score 658,015 / 1,000,000** (all 10 answered, all solved) —
-above the house two-phase baseline's 564,967. Full set runs in **26.3 s
-on 1 CPU** (table build ~0.6 s included), inside the 60 s wall budget.
-Two runs on the practice set produce byte-identical outputs.
+**Practice score 775,553 / 1,000,000** (all 10 answered, all solved) —
+above the house two-phase baseline's 564,967 and above v2's 670,078
+(same JS search, one axis, 658,015 in v1). Average 17.5 moves vs par
+~14.7. Full set runs in **32.9 s on 1 CPU** (table build ~0.8 s
+included), inside the 60 s wall budget; heap ~93 MB RSS, well under
+512 MB. Two runs on the practice set produce byte-identical outputs
+(the kit's L1 regrade reproduced the score).
 
 Ten further random 16–18-move scrambles (seeded generator, same no-
-cancelling-neighbours rule as the kit) were each solved in 19–22 moves
-and verified by applying the solution to the scrambled cube.
+cancelling-neighbours rule as the kit) were each solved in 12–19 moves
+(avg 17.1) and verified by applying the solution to the scrambled cube.
