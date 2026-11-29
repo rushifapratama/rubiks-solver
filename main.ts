@@ -22,9 +22,9 @@ import { moveName } from './cube.mjs';
 import { cubeFromFacelets, initTables, solveCube, tableStats } from './solver.mjs';
 
 // Total node budget for the whole set of 10 cubes. Calibrated so a full set
-// finishes in ~30 s on one CPU (the wall budget is 60 s), with the table
+// finishes in ~25 s on one CPU (the wall budget is 60 s), with the table
 // build on top of it; the count, not the clock, decides when to stop.
-const TOTAL_NODES = 140000000; // ~14M nodes per cube; ~29 s on 1 CPU here
+const TOTAL_NODES = 250000000; // ~25M nodes per cube; ~25 s on 1 CPU here
 
 const REQUIRED_FILES = [
   'main.ts',

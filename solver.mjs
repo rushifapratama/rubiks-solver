@@ -205,9 +205,11 @@ let cornerPrun, edgePrun, slicePrun2; // phase 2 pruning tables (single coords)
 // Combined pruning tables: the single-coordinate distances badly
 // underestimate the true depth (a random cube reads 4-5 but needs 11), so
 // the search drowns. The combined tables count the distance to solve two
-// coordinates at once and are far tighter.
+// coordinates at once and are far tighter: slice×twist, slice×flip and
+// twist×flip for phase 1; corner×slice and edge×slice for phase 2.
 let sliceTwistPrun; // [slice*2187 + twist], phase 1
 let sliceFlipPrun; // [slice*2048 + flip], phase 1
+let twistFlipPrun; // [twist*2048 + flip], phase 1
 let cornerSlicePrun; // [cperm*24 + sperm], phase 2
 let edgeSlicePrun; // [eperm*24 + sperm], phase 2
 
@@ -316,6 +318,7 @@ export function initTables() {
   slicePrun2 = buildPruningTable(24, 10, sliceMove2);
   sliceTwistPrun = buildCombinedTable(495, 2187, 18, sliceMove, twistMove);
   sliceFlipPrun = buildCombinedTable(495, 2048, 18, sliceMove, flipMove);
+  twistFlipPrun = buildCombinedTable(2187, 2048, 18, twistMove, flipMove);
   cornerSlicePrun = buildCombinedTable(40320, 24, 10, cornerMove, sliceMove2);
   edgeSlicePrun = buildCombinedTable(40320, 24, 10, edgeMove, sliceMove2);
 }
@@ -349,12 +352,14 @@ function buildCombinedTable(sizeA, sizeB, moves, moveA, moveB) {
   return prun;
 }
 
-// Phase-1 heuristic: the distance to solve (slice, twist) and (slice, flip)
-// at once. This dominates the single-coordinate distances.
+// Phase-1 heuristic: the distance to solve (slice, twist), (slice, flip)
+// and (twist, flip) at once. This dominates the single-coordinate distances.
 function h1(t, f, s) {
   const a = sliceTwistPrun[s * 2187 + t];
   const b = sliceFlipPrun[s * 2048 + f];
-  return a > b ? a : b;
+  const c = twistFlipPrun[t * 2048 + f];
+  let m = a > b ? a : b;
+  return c > m ? c : m;
 }
 
 // Phase-2 heuristic: the distance to solve (corner perm, slice perm) and
@@ -393,6 +398,12 @@ let nodeBudget = 0;
 let aborted = false;
 let bestMoves = null; // best solution found (array of move numbers)
 let bestLen = Infinity;
+let totalNodesSpent = 0; // nodes spent across restarts in one solveCube call
+// Per-restart move-order rotation: ties in the heuristic ordering keep the
+// rotated order (the insertion sorts below are stable), so different
+// restarts explore different prefixes of the same search tree.
+let orderShift1 = 0; // phase 1: rotation of the 18 moves
+let orderShift2 = 0; // phase 2: rotation of the 10 moves
 let p1Path = new Int8Array(16); // phase-1 moves on the current path
 let p2Path = new Int8Array(24); // phase-2 moves on the current path
 let p1Len = 0; // depth of the phase-1 state phase 2 is solving from
@@ -416,12 +427,18 @@ for (let d = 0; d < 24; d++) {
   CHILDH_BUF.push(new Int8Array(10));
 }
 
-// Working permutations for the phase-1 walk (ping-pong buffers, so applying
-// a move allocates nothing). Only cp/ep are needed: the phase-2 coordinates
-// at a solved node come from these.
+// Working permutations for replaying the phase-1 path at a solved state
+// (ping-pong buffers, so applying a move allocates nothing). Only cp/ep
+// are needed: the phase-2 coordinates at a solved node come from these.
+// NOTE: the descent itself no longer tracks cp/ep — the path is replayed
+// only at the rare solved states (see dfs1), which is far cheaper than
+// tracking every edge traversed.
 const workCp = [new Int8Array(8), new Int8Array(8)];
 const workEp = [new Int8Array(12), new Int8Array(12)];
 let workSide = 0;
+// The original cube's permutations, the replay's starting point.
+const origCp = new Int8Array(8);
+const origEp = new Int8Array(12);
 
 function applyMoveToWork(m) {
   const mv = EFF[m];
@@ -434,11 +451,13 @@ function applyMoveToWork(m) {
   workSide = 1 - workSide;
 }
 
-function undoMoveFromWork(m) {
-  // The inverse of move m: same face, power (2 - power).
-  const face = (m / 3) | 0;
-  const inv = face * 3 + (2 - (m % 3));
-  applyMoveToWork(inv);
+// Replay the current phase-1 path from the original cube into the work
+// buffers, so the solved state's permutations are available for phase 2.
+function replayPathToWork(depth) {
+  workCp[0].set(origCp);
+  workEp[0].set(origEp);
+  workSide = 0;
+  for (let i = 0; i < depth; i++) applyMoveToWork(p1Path[i]);
 }
 
 function oppositeFace(face) {
@@ -470,28 +489,35 @@ function dfs2(depth, cp, ep, sp, limit) {
   }
   if (depth + h > limit) return false;
   const prevFace = depth > 0 ? P2_FACE[p2Path[depth - 1]] : -1;
-  // Order the moves by the child's heuristic (cheapest first).
+  // Order the admissible moves by the child's heuristic (cheapest first).
+  // Only admissible moves get their heuristic computed.
   const order = ORDER_BUF[depth];
   const childH = CHILDH_BUF[depth];
-  for (let j = 0; j < 10; j++) {
-    childH[j] = h2(cornerMove[cp * 10 + j], edgeMove[ep * 10 + j], sliceMove2[sp * 10 + j]);
-    order[j] = j;
-  }
-  for (let i = 1; i < 10; i++) {
-    const key = order[i];
-    const kh = childH[key];
-    let k = i - 1;
-    while (k >= 0 && childH[order[k]] > kh) {
-      order[k + 1] = order[k];
-      k--;
-    }
-    order[k + 1] = key;
-  }
-  for (let oi = 0; oi < 10; oi++) {
-    const j = order[oi];
+  let nCand = 0;
+  for (let ji = 0; ji < 10; ji++) {
+    const j = (ji + orderShift2) % 10;
     const face = P2_FACE[j];
     if (face === prevFace) continue;
     if (prevFace !== -1 && face === oppositeFace(prevFace) && prevFace < face) continue;
+    childH[nCand] = h2(cornerMove[cp * 10 + j], edgeMove[ep * 10 + j], sliceMove2[sp * 10 + j]);
+    order[nCand] = j;
+    nCand++;
+  }
+  // Stable insertion sort by childH; the rotated candidate order breaks ties.
+  for (let i = 1; i < nCand; i++) {
+    const key = order[i];
+    const kh = childH[i];
+    let k = i - 1;
+    while (k >= 0 && childH[k] > kh) {
+      order[k + 1] = order[k];
+      childH[k + 1] = childH[k];
+      k--;
+    }
+    order[k + 1] = key;
+    childH[k + 1] = kh;
+  }
+  for (let oi = 0; oi < nCand; oi++) {
+    const j = order[oi];
     p2Path[depth] = j;
     if (
       dfs2(
@@ -538,6 +564,7 @@ function dfs1(depth, t, f, s, d1lim) {
     return;
   }
   if (t === 0 && f === 0 && s === 0) {
+    replayPathToWork(depth);
     const cp = permRank(workCp[workSide]);
     const ep = permRank(Array.from(workEp[workSide].slice(0, 8)));
     const sp = permRank(Array.from(workEp[workSide].slice(8)).map((v) => v - 8));
@@ -550,68 +577,82 @@ function dfs1(depth, t, f, s, d1lim) {
   const h = h1(t, f, s);
   if (depth + h > d1lim) return;
   const prevFace = depth > 0 ? (p1Path[depth - 1] / 3) | 0 : -1;
-  // Order the moves by the child's heuristic (cheapest first), so good
-  // phase-1 states are reached early.
+  // Order the admissible moves by the child's heuristic (cheapest first),
+  // so good phase-1 states are reached early. Only admissible moves get
+  // their heuristic computed (same-face and redundant opposite-face moves
+  // are never tried, so scoring them is wasted work).
   const order = ORDER1_BUF[depth];
   const childH = CHILDH1_BUF[depth];
-  for (let m = 0; m < 18; m++) {
-    childH[m] = h1(twistMove[t * 18 + m], flipMove[f * 18 + m], sliceMove[s * 18 + m]);
-    order[m] = m;
-  }
-  for (let i = 1; i < 18; i++) {
-    const key = order[i];
-    const kh = childH[key];
-    let k = i - 1;
-    while (k >= 0 && childH[order[k]] > kh) {
-      order[k + 1] = order[k];
-      k--;
-    }
-    order[k + 1] = key;
-  }
-  for (let oi = 0; oi < 18; oi++) {
-    const m = order[oi];
+  let nCand = 0;
+  for (let mi = 0; mi < 18; mi++) {
+    const m = (mi + orderShift1) % 18;
     const face = (m / 3) | 0;
     if (face === prevFace) continue;
     if (prevFace !== -1 && face === oppositeFace(prevFace) && prevFace < face) continue;
+    childH[nCand] = h1(twistMove[t * 18 + m], flipMove[f * 18 + m], sliceMove[s * 18 + m]);
+    order[nCand] = m;
+    nCand++;
+  }
+  // Stable insertion sort by childH; the rotated candidate order above
+  // breaks ties, so different restarts explore different tree prefixes.
+  for (let i = 1; i < nCand; i++) {
+    const key = order[i];
+    const kh = childH[i];
+    let k = i - 1;
+    while (k >= 0 && childH[k] > kh) {
+      order[k + 1] = order[k];
+      childH[k + 1] = childH[k];
+      k--;
+    }
+    order[k + 1] = key;
+    childH[k + 1] = kh;
+  }
+  for (let oi = 0; oi < nCand; oi++) {
+    const m = order[oi];
     p1Path[depth] = m;
-    applyMoveToWork(m);
     dfs1(depth + 1, twistMove[t * 18 + m], flipMove[f * 18 + m], sliceMove[s * 18 + m], d1lim);
-    undoMoveFromWork(m);
     if (aborted) return;
   }
 }
 
 // Solve one cube. Returns { moves: number[], nodes: number }.
-// The search spends at most `budget` nodes; a first solution (<=22 moves)
-// is found fast, then the remaining budget hunts for shorter ones.
-export function solveCube(cube, budget) {
-  nodes = 0;
-  nodeBudget = budget;
-  aborted = false;
+// The budget is split evenly over `restarts` passes, each with a different
+// move-order rotation, and only the shortest solution found is kept. The
+// incumbent bestLen tightens later passes, so they only accept strictly
+// shorter solutions. All budgets are fixed node counts, never the clock,
+// so the result is deterministic.
+export function solveCube(cube, budget, restarts = 1) {
   bestMoves = null;
   bestLen = Infinity;
+  totalNodesSpent = 0;
 
-  workCp[0].set(cube.cp);
-  workCp[1].set(cube.cp);
-  workEp[0].set(cube.ep);
-  workEp[1].set(cube.ep);
-  workSide = 0;
+  origCp.set(cube.cp);
+  origEp.set(cube.ep);
 
   const t0 = twistEncode(cube.co);
   const f0 = flipEncode(cube.eo);
   const s0 = sliceEncode(cube.ep);
   const h0 = h1(t0, f0, s0);
 
-  for (let d1lim = h0; d1lim <= MAX_D1; d1lim++) {
-    if (aborted) break;
-    p1Len = 0;
-    dfs1(0, t0, f0, s0, d1lim);
-    // A solution needs phase 1 strictly shorter than its total length.
-    if (bestMoves !== null && d1lim + 1 >= bestLen) break;
+  const perRestart = Math.floor(budget / restarts);
+  for (let r = 0; r < restarts; r++) {
+    orderShift1 = (r * 7) % 18;
+    orderShift2 = (r * 3) % 10;
+    nodes = 0;
+    nodeBudget = perRestart;
+    aborted = false;
+    for (let d1lim = h0; d1lim <= MAX_D1; d1lim++) {
+      if (aborted) break;
+      p1Len = 0;
+      dfs1(0, t0, f0, s0, d1lim);
+      // A solution needs phase 1 strictly shorter than its total length.
+      if (bestMoves !== null && d1lim + 1 >= bestLen) break;
+    }
+    totalNodesSpent += nodes;
   }
 
-  if (bestMoves === null) return { moves: [], nodes };
-  return { moves: bestMoves, nodes };
+  if (bestMoves === null) return { moves: [], nodes: totalNodesSpent };
+  return { moves: bestMoves, nodes: totalNodesSpent };
 }
 
 // Parse a facelet string into a Cube (null when invalid).
