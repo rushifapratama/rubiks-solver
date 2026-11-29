@@ -36,18 +36,32 @@ Herbert Kociemba's two-phase algorithm, implemented from scratch:
 - **WASM search** — `solver.wasm` is a faithful Rust port of `solver.mjs`
   (same tables, same search order, same node counts), so identical budgets
   give identical solutions at ~2x the node rate (~22M nodes/s vs ~10M).
-  The Rust source is shipped as `rust/solver.rs`; the `.wasm` (40 KB) is
-  built from it with `rustc -O` for `wasm32-unknown-unknown`.
+  The Rust source is shipped as `rust/solver.rs`; the `.wasm` (54 KB) is
+  built from it with `rustc -C opt-level=3` for `wasm32-unknown-unknown`.
+  The phase-1 search is a const-generic over the sandwich flag, so the
+  plain path compiles the sandwich check out entirely and runs at v4
+  speed.
+- **G1-sandwich deep round (v5)** — for cubes still >= 19 moves, one deep
+  search in the U/D variant runs with the sandwich enabled: at each
+  phase-1 node close to G1, a bounded phase-1 search on the *inverse*
+  state looks for a short tail into G1, and the two halves are joined
+  through phase 2. It reaches G1 states plain two-phase cannot reach at
+  the same length — on the practice set it finds a 16-move solution for
+  i006 where two-phase stalls at 19 even at 100M nodes. It needs ~12M
+  nodes in a single variant, which the split rounds never give, so it
+  runs as its own round (12,000,000 nodes, U/D variant only), enabled
+  only there, before round 2b.
 - **Staged node budget, not wall clock** — the whole 10-cube set shares one
-  fixed budget of 720,000,000 nodes, spent in stages: round 1 gives every
+  fixed budget of 770,000,000 nodes, spent in stages: round 1 gives every
   cube 6 variants x 4,000,000 nodes; round 2a gives cubes whose best is
-  >= 18 moves 6 x 10,000,000; round 2b gives cubes still >= 20 moves
-  6 x 18,000,000. Which cubes get the deep rounds depends only on each
-  cube's own best length so far. Nothing reads the clock, a file outside
-  `/bot`, `/input`, `/output` or `/tmp`, or the environment, so two runs on
-  the same set answer byte for byte the same. If the WASM module cannot
-  load, the entry falls back to the plain JS search (one round, six
-  variants, 250,000,000 nodes total).
+  >= 18 moves 6 x 10,000,000; round 3 (v5, sandwich) gives cubes whose
+  best is >= 19 moves one 12,000,000-node search in the U/D variant;
+  round 2b gives cubes still >= 20 moves 6 x 18,000,000. Which cubes get
+  the deep rounds depends only on each cube's own best length so far.
+  Nothing reads the clock, a file outside `/bot`, `/input`, `/output` or
+  `/tmp`, or the environment, so two runs on the same set answer byte for
+  byte the same. If the WASM module cannot load, the entry falls back to
+  the plain JS search (one round, six variants, 250,000,000 nodes total).
 
 `cube.mjs` is the kit's own cubie model and move definitions (the interface
 to the generator/checker); every coordinate, move table, pruning table and
@@ -80,20 +94,22 @@ kit's own scorer (`grade-local`, official harness):
 | i003 | 16 | 14 | 16 | 812,500 |
 | i004 | 16 | 14 | 15 | 896,889 |
 | i005 | 18 | 16 | 17 | 908,651 |
-| i006 | 16 | 14 | 19 | 634,349 |
+| i006 | 16 | 14 | 16 | 812,500 |
 | i007 | 16 | 14 | 19 | 634,349 |
 | i008 | 17 | 15 | 19 | 698,615 |
 | i009 | 18 | 16 | 20 | 712,000 |
 | i010 | 17 | 15 | 17 | 822,837 |
 
-**Practice score 775,553 / 1,000,000** (all 10 answered, all solved) —
-above the house two-phase baseline's 564,967 and above v2's 670,078
-(same JS search, one axis, 658,015 in v1). Average 17.5 moves vs par
-~14.7. Full set runs in **32.9 s on 1 CPU** (table build ~0.8 s
-included), inside the 60 s wall budget; heap ~93 MB RSS, well under
-512 MB. Two runs on the practice set produce byte-identical outputs
-(the kit's L1 regrade reproduced the score).
+**Practice score 793,368 / 1,000,000** (all 10 answered, all solved) —
+above the house two-phase baseline's 564,967, above v4's 775,553 (same
+search without the sandwich round) and above v2's 670,078 (same JS
+search, one axis, 658,015 in v1). Average 17.2 moves vs par ~14.7. Full
+set runs in **36.4 s on 1 CPU** (table build ~0.8 s included), inside
+the 60 s wall budget; heap ~120 MB RSS, well under 512 MB. Two runs on
+the practice set produce byte-identical outputs (the kit's L1 regrade
+reproduced the score).
 
 Ten further random 16–18-move scrambles (seeded generator, same no-
-cancelling-neighbours rule as the kit) were each solved in 12–19 moves
-(avg 17.1) and verified by applying the solution to the scrambled cube.
+cancelling-neighbours rule as the kit) were each solved in 15–19 moves
+(avg 17.7) and verified by applying the solution to the scrambled cube
+(score 792 on that set).

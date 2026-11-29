@@ -26,6 +26,11 @@ export function initWasm() {
   wasm.init_tables();
 }
 
+// Enable/disable the G1-sandwich search (v5) in the WASM solver.
+export function setSandwich(on) {
+  wasm.set_sandwich(on ? 1 : 0);
+}
+
 function twistEncode(co) {
   let t = 0;
   for (let i = 0; i < 7; i++) t = t * 3 + co[i];

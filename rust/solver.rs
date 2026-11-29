@@ -184,6 +184,53 @@ fn build_eff() -> [CubieMove; 18] {
     eff
 }
 
+// --- G1-Sandwich helpers (v5) ---
+// The sandwich splits the phase-1 work: P from the scramble side and a
+// short Q from the inverse side, with (P.S).Q in G1. Equivalently A = Q^-1
+// takes (P.S)^-1 to G1, so at a phase-1 node x = P.S we run a bounded
+// search on x^-1; for each G1 state h = A.x^-1 found, phase 2 gives R and
+// the full solution is M = P ++ invert(R) ++ invert(A). Every candidate M
+// is verified against the original cube before it is accepted.
+fn invert_move(m: usize) -> usize {
+    let p = m % 3;
+    (m / 3) * 3 + if p == 1 { 1 } else { 2 - p }
+}
+
+// Inverse cube: C^-1 (mirrors rotate.mjs inverseCube).
+fn inverse_cube(
+    cp: &[u8; 8], co: &[u8; 8], ep: &[u8; 12], eo: &[u8; 12],
+) -> ([u8; 8], [u8; 8], [u8; 12], [u8; 12]) {
+    let mut icp = [0u8; 8];
+    let mut ico = [0u8; 8];
+    let mut iep = [0u8; 12];
+    let mut ieo = [0u8; 12];
+    for i in 0..8 {
+        icp[cp[i] as usize] = i as u8;
+        ico[cp[i] as usize] = ((3 - co[i]) % 3) as u8;
+    }
+    for i in 0..12 {
+        iep[ep[i] as usize] = i as u8;
+        ieo[ep[i] as usize] = eo[i];
+    }
+    (icp, ico, iep, ieo)
+}
+
+// Apply move mv (a CubieMove) to a full cube state, in place.
+fn apply_move_full(cp: &mut [u8; 8], co: &mut [u8; 8], ep: &mut [u8; 12], eo: &mut [u8; 12], mv: &CubieMove) {
+    let ocp = *cp;
+    let oco = *co;
+    let oep = *ep;
+    let oeo = *eo;
+    for to in 0..8 {
+        cp[to] = ocp[mv.cp[to] as usize];
+        co[to] = (oco[mv.cp[to] as usize] + mv.co[to]) % 3;
+    }
+    for to in 0..12 {
+        ep[to] = oep[mv.ep[to] as usize];
+        eo[to] = (oeo[mv.ep[to] as usize] + mv.eo[to]) % 2;
+    }
+}
+
 const P2_MOVES: [usize; 10] = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16];
 const P2_FACE: [usize; 10] = [0, 0, 0, 3, 3, 3, 1, 4, 2, 5];
 
@@ -481,6 +528,19 @@ pub struct Search<'a> {
     work_side: usize,
     orig_cp: [u8; 8],
     orig_ep: [u8; 12],
+    sandwich: bool,
+    orig_co: [u8; 8],
+    orig_eo: [u8; 12],
+    // Sandwich working state (reused across triggers).
+    sw_cp: [u8; 8],
+    sw_co: [u8; 8],
+    sw_ep: [u8; 12],
+    sw_eo: [u8; 12],
+    sw_path: [u8; 8],
+    sw_p2_path: [u8; 24],
+    sw_p2_nodes: u64,
+    sw_inner_nodes: u64,
+    sw_inner_cap: u64,
 }
 
 impl<'a> Search<'a> {
@@ -510,6 +570,18 @@ impl<'a> Search<'a> {
             work_side: 0,
             orig_cp: [0; 8],
             orig_ep: [0; 12],
+            sandwich: false,
+            orig_co: [0; 8],
+            orig_eo: [0; 12],
+            sw_cp: [0; 8],
+            sw_co: [0; 8],
+            sw_ep: [0; 12],
+            sw_eo: [0; 12],
+            sw_path: [0; 8],
+            sw_p2_path: [0; 24],
+            sw_p2_nodes: 0,
+            sw_inner_nodes: 0,
+            sw_inner_cap: 0,
         }
     }
 
@@ -641,7 +713,266 @@ impl<'a> Search<'a> {
         false
     }
 
-    fn dfs1(&mut self, depth: i32, t: u32, f: u32, s: u32, d1lim: i32) {
+    // --- G1-Sandwich (v5) ---
+    // Standalone phase 2: IDA* over phase-2 moves, returns the move list
+    // (P2_MOVES values) or None. Mirrors dfs2/solve_phase2 but returns the
+    // path instead of recording into best_moves, so the sandwich can build
+    // M = P ++ invert(R) ++ invert(A) from it. Move order is the natural
+    // one (no restart rotation), matching the JS sandwich experiment.
+    fn dfs2_moves(&mut self, depth: i32, cp: u32, ep: u32, sp: u32, limit: i32) -> bool {
+        if self.aborted {
+            return true;
+        }
+        self.nodes += 1;
+        self.sw_p2_nodes += 1;
+        if self.nodes >= self.node_budget || self.sw_p2_nodes >= P2_NODE_CAP {
+            if self.nodes >= self.node_budget {
+                self.aborted = true;
+            }
+            return false;
+        }
+        let h = self.tables.h2(cp, ep, sp);
+        if h == 0 {
+            return true;
+        }
+        if depth + h > limit {
+            return false;
+        }
+        let prev_face: i32 = if depth > 0 { P2_FACE[self.sw_p2_path[(depth - 1) as usize] as usize] as i32 } else { -1 };
+        let mut order = [0u8; 10];
+        let mut child_h = [0i8; 10];
+        let mut n_cand = 0usize;
+        for j in 0..10 {
+            let face = P2_FACE[j] as i32;
+            if face == prev_face {
+                continue;
+            }
+            if prev_face != -1 && face == opposite_face(prev_face) && prev_face < face {
+                continue;
+            }
+            child_h[n_cand] = unsafe { self.tables.h2(
+                u16at(&self.tables.corner_move, cp as usize * 10 + j) as u32,
+                u16at(&self.tables.edge_move, ep as usize * 10 + j) as u32,
+                u8at(&self.tables.slice_move2, sp as usize * 10 + j) as u32,
+            ) } as i8;
+            order[n_cand] = j as u8;
+            n_cand += 1;
+        }
+        for i in 1..n_cand {
+            let key = order[i];
+            let kh = child_h[i];
+            let mut k = i as i32 - 1;
+            while k >= 0 && child_h[k as usize] > kh {
+                order[(k + 1) as usize] = order[k as usize];
+                child_h[(k + 1) as usize] = child_h[k as usize];
+                k -= 1;
+            }
+            order[(k + 1) as usize] = key;
+            child_h[(k + 1) as usize] = kh;
+        }
+        for oi in 0..n_cand {
+            let j = order[oi] as usize;
+            self.sw_p2_path[depth as usize] = j as u8;
+            if self.dfs2_moves(
+                depth + 1,
+                unsafe { u16at(&self.tables.corner_move, cp as usize * 10 + j) } as u32,
+                unsafe { u16at(&self.tables.edge_move, ep as usize * 10 + j) } as u32,
+                unsafe { u8at(&self.tables.slice_move2, sp as usize * 10 + j) } as u32,
+                limit,
+            ) {
+                return true;
+            }
+            if self.aborted {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn phase2_moves(&mut self, cp: u32, ep: u32, sp: u32, limit: i32) -> Option<Vec<u8>> {
+        let h0 = self.tables.h2(cp, ep, sp);
+        if h0 > limit {
+            return None;
+        }
+        self.sw_p2_nodes = 0;
+        let mut lim = h0;
+        while lim <= limit {
+            if self.dfs2_moves(0, cp, ep, sp, lim) {
+                if self.aborted {
+                    return None;
+                }
+                let mut out = Vec::new();
+                for i in 0..lim as usize {
+                    out.push(P2_MOVES[self.sw_p2_path[i] as usize] as u8);
+                }
+                return Some(out);
+            }
+            if self.aborted || self.sw_p2_nodes >= P2_NODE_CAP {
+                return None;
+            }
+            lim += 1;
+        }
+        None
+    }
+
+    // Verify a full move list against the original cube. Every sandwich
+    // candidate is checked before it is accepted.
+    fn verify_moves(&self, moves: &[u8]) -> bool {
+        let mut cp = self.orig_cp;
+        let mut co = self.orig_co;
+        let mut ep = self.orig_ep;
+        let mut eo = self.orig_eo;
+        for &m in moves {
+            let mv = self.eff[m as usize];
+            apply_move_full(&mut cp, &mut co, &mut ep, &mut eo, &mv);
+        }
+        cp == [0, 1, 2, 3, 4, 5, 6, 7]
+            && co == [0; 8]
+            && ep == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            && eo == [0; 12]
+    }
+
+    // Inner sandwich search: bounded phase-1 search on the inverse state
+    // (self.sw_cp/co/ep/eo, tracked with (t, f, s)). On reaching G1, run
+    // phase 2 and build M = P ++ invert(R) ++ invert(A).
+    fn dfs_inv(&mut self, q: i32, t: u32, f: u32, s: u32, outer_depth: i32, tail: i32) {
+        if self.aborted {
+            return;
+        }
+        self.nodes += 1;
+        self.sw_inner_nodes += 1;
+        if self.nodes >= self.node_budget || self.sw_inner_nodes >= self.sw_inner_cap {
+            if self.nodes >= self.node_budget {
+                self.aborted = true;
+            }
+            return;
+        }
+        if t == 0 && f == 0 && s == 0 {
+            let cp = perm_rank(&self.sw_cp);
+            let mut ep8 = [0u8; 8];
+            ep8.copy_from_slice(&self.sw_ep[0..8]);
+            let ep = perm_rank(&ep8);
+            let mut sp4 = [0u8; 4];
+            for i in 0..4 {
+                sp4[i] = self.sw_ep[8 + i] - 8;
+            }
+            let sp = perm_rank(&sp4);
+            let room = std::cmp::min(self.best_len - 1, MAX_LEN) - (outer_depth + q);
+            if room >= 0 {
+                if let Some(r) = self.phase2_moves(cp, ep, sp, room) {
+                    let mut m: Vec<u8> = Vec::new();
+                    for i in 0..outer_depth as usize {
+                        m.push(self.p1_path[i]);
+                    }
+                    for i in (0..r.len()).rev() {
+                        m.push(invert_move(r[i] as usize) as u8);
+                    }
+                    for i in (0..q as usize).rev() {
+                        m.push(invert_move(self.sw_path[i] as usize) as u8);
+                    }
+                    if (m.len() as i32) < self.best_len && self.verify_moves(&m) {
+                        self.best_len = m.len() as i32;
+                        self.best_moves = m;
+                    }
+                }
+            }
+            return;
+        }
+        if q >= tail {
+            return;
+        }
+        let h = self.tables.h1(t, f, s);
+        if q + h > tail {
+            return;
+        }
+        if outer_depth + q + h >= self.best_len {
+            return;
+        }
+        let prev_face: i32 = if q > 0 { (self.sw_path[(q - 1) as usize] / 3) as i32 } else { -1 };
+        let mut order = [0u8; 18];
+        let mut child_h = [0i8; 18];
+        let mut n_cand = 0usize;
+        for m in 0..18 {
+            let face = (m / 3) as i32;
+            if face == prev_face {
+                continue;
+            }
+            if prev_face != -1 && face == opposite_face(prev_face) && prev_face < face {
+                continue;
+            }
+            child_h[n_cand] = unsafe { self.tables.h1(
+                u16at(&self.tables.twist_move, t as usize * 18 + m) as u32,
+                u16at(&self.tables.flip_move, f as usize * 18 + m) as u32,
+                u16at(&self.tables.slice_move, s as usize * 18 + m) as u32,
+            ) } as i8;
+            order[n_cand] = m as u8;
+            n_cand += 1;
+        }
+        for i in 1..n_cand {
+            let key = order[i];
+            let kh = child_h[i];
+            let mut k = i as i32 - 1;
+            while k >= 0 && child_h[k as usize] > kh {
+                order[(k + 1) as usize] = order[k as usize];
+                child_h[(k + 1) as usize] = child_h[k as usize];
+                k -= 1;
+            }
+            order[(k + 1) as usize] = key;
+            child_h[(k + 1) as usize] = kh;
+        }
+        for oi in 0..n_cand {
+            let m = order[oi] as usize;
+            self.sw_path[q as usize] = m as u8;
+            let mv = self.eff[m];
+            apply_move_full(&mut self.sw_cp, &mut self.sw_co, &mut self.sw_ep, &mut self.sw_eo, &mv);
+            self.dfs_inv(
+                q + 1,
+                unsafe { u16at(&self.tables.twist_move, t as usize * 18 + m) } as u32,
+                unsafe { u16at(&self.tables.flip_move, f as usize * 18 + m) } as u32,
+                unsafe { u16at(&self.tables.slice_move, s as usize * 18 + m) } as u32,
+                outer_depth,
+                tail,
+            );
+            let mv_inv = self.eff[invert_move(m)];
+            apply_move_full(&mut self.sw_cp, &mut self.sw_co, &mut self.sw_ep, &mut self.sw_eo, &mv_inv);
+            if self.aborted {
+                return;
+            }
+        }
+    }
+
+    // Sandwich check at a phase-1 node: replay P from the original cube,
+    // take the inverse, and if it is within TAIL of G1, run the bounded
+    // inverse search. TAIL = 4, proxy threshold 5 (matches the JS
+    // experiment, which found i006 19 -> 16 with these values).
+    fn try_sandwich(&mut self, depth: i32) {
+        let mut cp = self.orig_cp;
+        let mut co = self.orig_co;
+        let mut ep = self.orig_ep;
+        let mut eo = self.orig_eo;
+        for i in 0..depth as usize {
+            let mv = self.eff[self.p1_path[i] as usize];
+            apply_move_full(&mut cp, &mut co, &mut ep, &mut eo, &mv);
+        }
+        let (icp, ico, iep, ieo) = inverse_cube(&cp, &co, &ep, &eo);
+        let it = twist_encode(&ico);
+        let i_f = flip_encode(&ieo);
+        let i_s = slice_encode(&iep);
+        let hinv = self.tables.h1(it, i_f, i_s);
+        if hinv > 4 || depth + hinv >= self.best_len {
+            return;
+        }
+        self.sw_cp = icp;
+        self.sw_co = ico;
+        self.sw_ep = iep;
+        self.sw_eo = ieo;
+        self.sw_inner_nodes = 0;
+        self.sw_inner_cap = 5000;
+        self.dfs_inv(0, it, i_f, i_s, depth, 4);
+    }
+
+
+    fn dfs1<const SW: bool>(&mut self, depth: i32, t: u32, f: u32, s: u32, d1lim: i32) {
         if self.aborted {
             return;
         }
@@ -675,7 +1006,18 @@ impl<'a> Search<'a> {
         if depth + h > d1lim {
             return;
         }
-        let prev_face: i32 = if depth > 0 { (self.p1_path[(depth - 1) as usize] / 3) as i32 } else { -1 };
+        // G1-Sandwich (v5): if the forward state is close to G1, the
+        // inverse state may be within a short tail of G1 too; try it.
+        // Proxy h <= 4 keeps the replay cost low (h <= 5 cost +7 s for no
+        // gain: the wins need h1(y) <= 4, and h1(y) is within ~1 of h1(x)).
+        // SW is a const generic, so when the sandwich is off this block
+        // is compiled out entirely and the plain path runs at v4 speed.
+        if SW && h <= 4 && depth + h < self.best_len {
+            self.try_sandwich(depth);
+            if self.aborted {
+                return;
+            }
+        }
         let prev_face: i32 = if depth > 0 { (self.p1_path[(depth - 1) as usize] / 3) as i32 } else { -1 };
         let mut order = [0u8; 18];
         let mut child_h = [0i8; 18];
@@ -721,7 +1063,7 @@ impl<'a> Search<'a> {
         for oi in 0..n_cand {
             let m = order[oi] as usize;
             self.p1_path[depth as usize] = m as u8;
-            self.dfs1(
+            self.dfs1::<SW>(
                 depth + 1,
                 unsafe { u16at(&self.tables.twist_move, t as usize * 18 + m) } as u32,
                 unsafe { u16at(&self.tables.flip_move, f as usize * 18 + m) } as u32,
@@ -741,6 +1083,15 @@ impl<'a> Search<'a> {
         self.total_nodes_spent = 0;
         self.orig_cp = *orig_cp;
         self.orig_ep = *orig_ep;
+        // Sandwich needs the original cube's full state; co/eo are
+        // determined by the phase-1 coordinates, so decode them here
+        // (no ABI change). Only when the sandwich is on, so the plain
+        // path pays nothing.
+        self.sandwich = unsafe { SANDWICH_MODE } != 0;
+        if self.sandwich {
+            twist_decode(t0, &mut self.orig_co);
+            flip_decode(f0, &mut self.orig_eo);
+        }
         let h0 = self.tables.h1(t0, f0, s0);
         let per_restart = budget / restarts as u64;
         for r in 0..restarts {
@@ -755,7 +1106,13 @@ impl<'a> Search<'a> {
                     break;
                 }
                 self.p1_len = 0;
-                self.dfs1(0, t0, f0, s0, d1lim);
+                // Dispatch once per depth limit: the plain path runs the
+                // SW=false specialization with the sandwich compiled out.
+                if self.sandwich {
+                    self.dfs1::<true>(0, t0, f0, s0, d1lim);
+                } else {
+                    self.dfs1::<false>(0, t0, f0, s0, d1lim);
+                }
                 if !self.best_moves.is_empty() && d1lim + 1 >= self.best_len {
                     break;
                 }
@@ -772,6 +1129,7 @@ impl<'a> Search<'a> {
 // ---------------------------------------------------------------------------
 static TABLES: OnceLock<Tables> = OnceLock::new();
 static mut ORDER_MODE: u32 = 0; // 0 = full-h1 ordering, 1 = sliceTwist-only ordering (cheaper)
+static mut SANDWICH_MODE: u32 = 0; // 0 = plain two-phase, 1 = G1-sandwich enabled (v5)
 static mut OUT_BUF: [u8; 32] = [0; 32];
 static mut OUT_LEN: u32 = 0;
 
@@ -783,6 +1141,11 @@ pub extern "C" fn init_tables() {
 #[no_mangle]
 pub extern "C" fn set_order_mode(m: u32) {
     unsafe { ORDER_MODE = m; }
+}
+
+#[no_mangle]
+pub extern "C" fn set_sandwich(m: u32) {
+    unsafe { SANDWICH_MODE = m; }
 }
 
 /// Scratch buffer for cp/ep inputs (8 + 12 bytes), owned by the module so

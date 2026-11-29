@@ -10,16 +10,29 @@
 // Every cube is solved six ways — the three choices of phase-1 axis (U/D,
 // R/L, F/B, reached by whole-cube rotation) times the cube and its inverse
 // (NISS: a solution for the inverse cube, inverted, solves the original) —
-// and the shortest solution found is kept.
+// and the shortest solution found is kept. v5 adds the G1-Sandwich: at a
+// phase-1 node close to G1, a short tail is also tried from the inverse
+// side (a sequence taking the inverse state to G1), which reaches G1 states
+// plain two-phase cannot reach at the same length — it found i006 19 -> 16
+// in the practice set where two-phase stalls at 19 even at 100M nodes.
 //
-// The 10-cube set shares one fixed NODE budget (720,000,000 nodes, ~33 s on
+// The 10-cube set shares one fixed NODE budget (770,000,000 nodes, ~35 s on
 // 1 CPU here), spent in stages, and the choice of which cubes get the deep
 // rounds uses only each cube's own best length so far — never the clock,
 // never a practice-set identity — so two runs on the same set answer byte
 // for byte the same:
 //   round 1: every cube, 6 variants x 4,000,000 nodes;
 //   round 2a: cubes whose best is >= 18 moves, 6 variants x 10,000,000;
-//   round 2b: cubes still >= 20 moves, 6 variants x 18,000,000.
+//   round 3 (v5): cubes whose best is >= 19 moves, one deep G1-sandwich
+//     search in the UD variant x 12,000,000 nodes. The sandwich splits the
+//     phase-1 work (P from the scramble side, a short tail Q from the
+//     inverse side) and reaches G1 states plain two-phase cannot reach at
+//     the same length — it found i006 19 -> 16 in the practice set where
+//     two-phase stalls at 19 even at 100M nodes. It needs ~12M nodes in a
+//     single variant, which the split rounds never give, so it runs as its
+//     own round, enabled only there, before R2b;
+//   round 2b: cubes still >= 20 moves, 6 variants x 18,000,000 nodes
+//     (i004 needs the full 18M/var in FB for its 15).
 // A round that would pass the cap gets the remainder split across its six
 // variants instead. If the WASM module cannot load, the entry falls back to
 // the plain JS search (one round, 6 variants, 250,000,000 nodes total).
@@ -35,17 +48,25 @@ import { fileURLToPath } from 'node:url';
 import { moveName } from './cube.mjs';
 import { cubeFromFacelets, initTables, solveCube } from './solver.mjs';
 import { AXES, rotateCube, mapMovesBack, inverseCube, invertMoves } from './rotate.mjs';
-import { initWasm, solveWasm } from './wasm-runner.mjs';
+import { initWasm, solveWasm, setSandwich } from './wasm-runner.mjs';
 
 // Total node budget for the whole set (WASM engine). Calibrated so a full
-// set finishes in ~33 s on one CPU here (the wall budget is 60 s); the
+// set finishes in ~35 s on one CPU here (the wall budget is 60 s); the
 // count, not the clock, decides when to stop.
-const CAP_NODES = 720000000;
+const CAP_NODES = 770000000;
 const R1_PER_VARIANT = 4000000;
 const R2A_PER_VARIANT = 10000000;
-const R2B_PER_VARIANT = 18000000;
 const R2A_MIN_BEST = 18;
+const R2B_PER_VARIANT = 18000000;
 const R2B_MIN_BEST = 20;
+// v5 sandwich round: the worst cubes get one deep G1-sandwich search in
+// the UD variant. The sandwich needs ~12M nodes in a single variant to
+// find the short solutions plain two-phase misses (i006 19 -> 16 at 12M);
+// the staged rounds split the budget across variants, so no single search
+// ever reaches that depth. It runs before R2b so R2b (which i004 needs at
+// the full 18M/var for its 15) still gets its budget.
+const R3_PER_VARIANT = 12000000;
+const R3_MIN_BEST = 19;
 // Fallback (JS engine) total node budget: ~24 s on 1 CPU here.
 const JS_TOTAL_NODES = 250000000;
 
@@ -201,15 +222,43 @@ function main() {
     spent += used;
   };
 
+  // v5 sandwich round: one deep sandwich search in the UD variant for a
+  // worst cube. The sandwich is enabled only here (setSandwich below), so
+  // R1/R2a run at full two-phase speed.
+  const runSandwichRound = (c: { id: string; cube: any; best: number[] | null }, perVariant: number) => {
+    const room = CAP_NODES - spent;
+    if (room <= 0) return;
+    const budget = Math.min(perVariant, room);
+    const v = variants.find((x) => x.name === 'UD')!;
+    const { cube: vc, unmap } = v.make(c.cube);
+    const r = solve(vc, budget);
+    spent += r.nodes;
+    const mapped = unmap(r.moves);
+    if (c.best === null || mapped.length < c.best.length) c.best = mapped;
+  };
+
   const byBestDesc = (a: { id: string; best: number[] | null }, b: { id: string; best: number[] | null }) =>
     (b.best?.length ?? 0) - (a.best?.length ?? 0) || (a.id < b.id ? -1 : 1);
 
+  // R1/R2a run with the sandwich off (full two-phase speed, v4 behavior).
+  setSandwich(0);
   for (const c of cubes) runRound(c, R1_PER_VARIANT);
   for (const c of cubes) writeOut(c);
   for (const c of cubes.filter((c) => (c.best?.length ?? 0) >= R2A_MIN_BEST).sort(byBestDesc)) {
     runRound(c, R2A_PER_VARIANT);
   }
   for (const c of cubes) writeOut(c);
+  // R3 (v5): the G1-sandwich deep round for the worst cubes. Enabled only
+  // here, so the earlier rounds pay no sandwich overhead. It runs before
+  // R2b so R2b still gets its full budget (i004 needs 18M/var for its 15).
+  setSandwich(1);
+  for (const c of cubes.filter((c) => (c.best?.length ?? 0) >= R3_MIN_BEST).sort(byBestDesc)) {
+    runSandwichRound(c, R3_PER_VARIANT);
+  }
+  for (const c of cubes) writeOut(c);
+  // R2b: the deepest plain round for cubes still >= 20 (i004 needs the
+  // full 18M/var in FB for its 15). Sandwich off again.
+  setSandwich(0);
   for (const c of cubes.filter((c) => (c.best?.length ?? 0) >= R2B_MIN_BEST).sort(byBestDesc)) {
     runRound(c, R2B_PER_VARIANT);
   }
