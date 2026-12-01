@@ -31,6 +31,11 @@ export function setSandwich(on) {
   wasm.set_sandwich(on ? 1 : 0);
 }
 
+// Enable/disable the 1-pass deep DFS (v13) in the WASM solver.
+export function setOnePass(on) {
+  wasm.set_onepass(on ? 1 : 0);
+}
+
 function twistEncode(co) {
   let t = 0;
   for (let i = 0; i < 7; i++) t = t * 3 + co[i];

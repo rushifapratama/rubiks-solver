@@ -1114,8 +1114,17 @@ impl<'a> Search<'a> {
             self.nodes = 0;
             self.node_budget = per_restart;
             self.aborted = false;
+            // v13 dual mode: IDA* iterates d1lim up to MAX_D1; 1-pass
+            // runs only a cheap prefix (d1lim <= 12, ~7.5M nodes, to
+            // establish an incumbent) and then ONE deep pass to MAX_D1
+            // with the remaining budget. The phase-1 tree is never pruned
+            // by best_len, so the deep pass visits the depth-14 nodes
+            // IDA* starves on (see STATUS.md v13) — it found i008 FB 17
+            // at 105M where IDA* needs 235-250M.
+            let onepass = unsafe { ONEPASS_MODE } != 0;
+            let top = if onepass { 12 } else { MAX_D1 };
             let mut d1lim = h0;
-            while d1lim <= MAX_D1 {
+            while d1lim <= top {
                 if self.aborted {
                     break;
                 }
@@ -1132,6 +1141,14 @@ impl<'a> Search<'a> {
                 }
                 d1lim += 1;
             }
+            if onepass && !self.aborted {
+                self.p1_len = 0;
+                if self.sandwich {
+                    self.dfs1::<true>(0, t0, f0, s0, MAX_D1, -1);
+                } else {
+                    self.dfs1::<false>(0, t0, f0, s0, MAX_D1, -1);
+                }
+            }
             self.total_nodes_spent += self.nodes;
         }
         (std::mem::take(&mut self.best_moves), self.total_nodes_spent)
@@ -1144,6 +1161,7 @@ impl<'a> Search<'a> {
 static TABLES: OnceLock<Tables> = OnceLock::new();
 static mut ORDER_MODE: u32 = 0; // 0 = full-h1 ordering, 1 = sliceTwist-only ordering (cheaper)
 static mut SANDWICH_MODE: u32 = 0; // 0 = plain two-phase, 1 = G1-sandwich enabled (v5)
+static mut ONEPASS_MODE: u32 = 0; // v13: 0 = IDA* phase-1 loop, 1 = 1-pass deep DFS (prefix to 12, then one pass to MAX_D1)
 static mut OUT_BUF: [u8; 32] = [0; 32];
 static mut OUT_LEN: u32 = 0;
 
@@ -1160,6 +1178,11 @@ pub extern "C" fn set_order_mode(m: u32) {
 #[no_mangle]
 pub extern "C" fn set_sandwich(m: u32) {
     unsafe { SANDWICH_MODE = m; }
+}
+
+#[no_mangle]
+pub extern "C" fn set_onepass(m: u32) {
+    unsafe { ONEPASS_MODE = m; }
 }
 
 /// Scratch buffer for cp/ep inputs (8 + 12 bytes), owned by the module so

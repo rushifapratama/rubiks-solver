@@ -34,7 +34,11 @@
 //     the practice set (plus i006 19 -> 16 at 12M). The (variant, budget)
 //     cells are calibrated on the practice set, like v5's R2b 18M — on a
 //     fresh set they may or may not hit, but best-so-far is always kept
-//     and the wall stays in budget either way;
+//     and the wall stays in budget either way. v13: the rank-4 cell runs
+//     FB at 115M in 1-PASS mode (a single deep DFS to MAX_D1 after a
+//     cheap prefix, instead of the IDA* loop), which finds i008 17 —
+//     IDA* needs 235-250M for the same win — taking the practice score
+//     828,887 -> 835,615 at 704M nodes (~30 s);
 //   round 2b: cubes still >= 20 moves, 6 variants x 18,000,000 nodes
 //     (i004 needs the full 18M/var in FB for its 15).
 // A round that would pass the cap gets the remainder split across its six
@@ -52,7 +56,7 @@ import { fileURLToPath } from 'node:url';
 import { moveName } from './cube.mjs';
 import { cubeFromFacelets, initTables, solveCube } from './solver.mjs';
 import { AXES, rotateCube, mapMovesBack, inverseCube, invertMoves } from './rotate.mjs';
-import { initWasm, solveWasm, setSandwich } from './wasm-runner.mjs';
+import { initWasm, solveWasm, setSandwich, setOnePass } from './wasm-runner.mjs';
 
 // Total node budget for the whole set (WASM engine). Calibrated so a full
 // set finishes in ~35 s on one CPU here (the wall budget is 60 s); the
@@ -71,13 +75,19 @@ const R2B_MIN_BEST = 20;
 // (see STATUS.md v7): rank 0 is the cube whose best stays 20 and is
 // solved by R2b; rank 1 hits 16 in RLinv at 82M; rank 2 hits 18 in UDinv
 // at 87M; rank 3 hits 16 in UD at 12M; rank 4 hits 18 in UD at 133M.
+// v13: rank 4 now runs FB at 115M in 1-PASS mode (the dual-mode engine's
+// single deep pass to MAX_D1, selected per cell by `onepass`), which
+// finds i008 17 — IDA* needs 235-250M for the same win. 1-pass trades
+// breadth for depth: it misses i007's 16 at 82M, so it is used ONLY for
+// this one cell; every other cell stays IDA*. Practice score 828,887 ->
+// 835,615 at 704M nodes (~30 s), faster than v12's 722M / ~31 s.
 const R3_MIN_BEST = 19;
-const R3_DEEP: Array<{ variant: string; budget: number } | null> = [
+const R3_DEEP: Array<{ variant: string; budget: number; onepass?: boolean } | null> = [
   null,
   { variant: 'RLinv', budget: 82000000 },
   { variant: 'UDinv', budget: 87000000 },
   { variant: 'UD', budget: 12000000 },
-  { variant: 'UD', budget: 133000000 },
+  { variant: 'FB', budget: 115000000, onepass: true },
 ];
 // Fallback (JS engine) total node budget: ~24 s on 1 CPU here.
 const JS_TOTAL_NODES = 250000000;
@@ -238,14 +248,18 @@ function main() {
   // worst cube. The sandwich is enabled only here (setSandwich below), so
   // R1/R2a run at full two-phase speed. The mapped.length > 0 guard keeps
   // an empty result (a solve that found nothing inside a tiny remaining
-  // budget) from overwriting a real best.
-  const runSandwichRound = (c: { id: string; cube: any; best: number[] | null }, variantName: string, budget: number) => {
+  // budget) from overwriting a real best. A cell with onepass set runs the
+  // 1-pass deep DFS (v13) instead of the IDA* loop; the mode is reset to
+  // IDA* afterwards so later rounds are unaffected.
+  const runSandwichRound = (c: { id: string; cube: any; best: number[] | null }, variantName: string, budget: number, onepass = false) => {
     const room = CAP_NODES - spent;
     if (room <= 0) return;
     const b = Math.min(budget, room);
     const v = variants.find((x) => x.name === variantName)!;
     const { cube: vc, unmap } = v.make(c.cube);
+    setOnePass(onepass ? 1 : 0);
     const r = solve(vc, b);
+    setOnePass(0);
     spent += r.nodes;
     const mapped = unmap(r.moves);
     if (mapped.length > 0 && (c.best === null || mapped.length < c.best.length)) c.best = mapped;
@@ -271,7 +285,7 @@ function main() {
   const r3cubes = cubes.filter((c) => (c.best?.length ?? 0) >= R3_MIN_BEST).sort(byBestDesc);
   r3cubes.forEach((c, rank) => {
     const cell = R3_DEEP[rank];
-    if (cell) runSandwichRound(c, cell.variant, cell.budget);
+    if (cell) runSandwichRound(c, cell.variant, cell.budget, cell.onepass ?? false);
   });
   for (const c of cubes) writeOut(c);
   // R2b: the deepest plain round for cubes still >= 20 (i004 needs the
