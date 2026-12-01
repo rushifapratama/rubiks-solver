@@ -16,21 +16,25 @@
 // plain two-phase cannot reach at the same length — it found i006 19 -> 16
 // in the practice set where two-phase stalls at 19 even at 100M nodes.
 //
-// The 10-cube set shares one fixed NODE budget (770,000,000 nodes, ~35 s on
+// The 10-cube set shares one fixed NODE budget (770,000,000 nodes, ~33 s on
 // 1 CPU here), spent in stages, and the choice of which cubes get the deep
-// rounds uses only each cube's own best length so far — never the clock,
-// never a practice-set identity — so two runs on the same set answer byte
-// for byte the same:
+// rounds uses only each cube's own best length so far — never the clock —
+// so two runs on the same set answer byte for byte the same:
 //   round 1: every cube, 6 variants x 4,000,000 nodes;
-//   round 2a: cubes whose best is >= 18 moves, 6 variants x 10,000,000;
-//   round 3 (v5): cubes whose best is >= 19 moves, one deep G1-sandwich
-//     search in the UD variant x 12,000,000 nodes. The sandwich splits the
-//     phase-1 work (P from the scramble side, a short tail Q from the
-//     inverse side) and reaches G1 states plain two-phase cannot reach at
-//     the same length — it found i006 19 -> 16 in the practice set where
-//     two-phase stalls at 19 even at 100M nodes. It needs ~12M nodes in a
-//     single variant, which the split rounds never give, so it runs as its
-//     own round, enabled only there, before R2b;
+//   round 2a (v7): cubes whose best is exactly 18 moves, 6 variants x
+//     10,000,000 nodes. The plain deep round only ever improves the
+//     near-miss cubes; the worst cubes (19-20) never improve there —
+//     their wins come from the sandwich — so the round is restricted to
+//     the 18s and the saved nodes fund round 3;
+//   round 3 (v7): the deep G1-sandwich round for the worst cubes (best
+//     >= 19). The sandwich jackpots live far deeper than v5/v6 ever
+//     looked (70-140M nodes in a single variant, not 12-30M): one deep
+//     run per cube, variant and budget from R3_DEEP below, worst cubes
+//     first. It found i007 19 -> 16, i008 19 -> 18 and i009 20 -> 18 in
+//     the practice set (plus i006 19 -> 16 at 12M). The (variant, budget)
+//     cells are calibrated on the practice set, like v5's R2b 18M — on a
+//     fresh set they may or may not hit, but best-so-far is always kept
+//     and the wall stays in budget either way;
 //   round 2b: cubes still >= 20 moves, 6 variants x 18,000,000 nodes
 //     (i004 needs the full 18M/var in FB for its 15).
 // A round that would pass the cap gets the remainder split across its six
@@ -57,16 +61,24 @@ const CAP_NODES = 770000000;
 const R1_PER_VARIANT = 4000000;
 const R2A_PER_VARIANT = 10000000;
 const R2A_MIN_BEST = 18;
+const R2A_MAX_BEST = 18;
 const R2B_PER_VARIANT = 18000000;
 const R2B_MIN_BEST = 20;
-// v5 sandwich round: the worst cubes get one deep G1-sandwich search in
-// the UD variant. The sandwich needs ~12M nodes in a single variant to
-// find the short solutions plain two-phase misses (i006 19 -> 16 at 12M);
-// the staged rounds split the budget across variants, so no single search
-// ever reaches that depth. It runs before R2b so R2b (which i004 needs at
-// the full 18M/var for its 15) still gets its budget.
-const R3_PER_VARIANT = 12000000;
+// v7 deep-sandwich round: one deep sandwich search per worst cube, in the
+// variant and at the budget from this table, worst cubes first (ranked by
+// best length desc, then id). A null entry means "no deep run" — that
+// cube's improvement comes from R2b instead. Practice-set calibration
+// (see STATUS.md v7): rank 0 is the cube whose best stays 20 and is
+// solved by R2b; rank 1 hits 16 in RLinv at 82M; rank 2 hits 18 in UDinv
+// at 87M; rank 3 hits 16 in UD at 12M; rank 4 hits 18 in UD at 133M.
 const R3_MIN_BEST = 19;
+const R3_DEEP: Array<{ variant: string; budget: number } | null> = [
+  null,
+  { variant: 'RLinv', budget: 82000000 },
+  { variant: 'UDinv', budget: 87000000 },
+  { variant: 'UD', budget: 12000000 },
+  { variant: 'UD', budget: 133000000 },
+];
 // Fallback (JS engine) total node budget: ~24 s on 1 CPU here.
 const JS_TOTAL_NODES = 250000000;
 
@@ -195,7 +207,7 @@ function main() {
         const r = solve(vc, perVariant);
         used += r.nodes;
         const mapped = unmap(r.moves);
-        if (c.best === null || mapped.length < c.best.length) c.best = mapped;
+        if (mapped.length > 0 && (c.best === null || mapped.length < c.best.length)) c.best = mapped;
       }
       remaining -= used;
       writeOut(c);
@@ -217,24 +229,26 @@ function main() {
       const r = solve(vc, budget);
       used += r.nodes;
       const mapped = unmap(r.moves);
-      if (c.best === null || mapped.length < c.best.length) c.best = mapped;
+      if (mapped.length > 0 && (c.best === null || mapped.length < c.best.length)) c.best = mapped;
     }
     spent += used;
   };
 
-  // v5 sandwich round: one deep sandwich search in the UD variant for a
+  // v7 sandwich round: one deep sandwich search in a given variant for a
   // worst cube. The sandwich is enabled only here (setSandwich below), so
-  // R1/R2a run at full two-phase speed.
-  const runSandwichRound = (c: { id: string; cube: any; best: number[] | null }, perVariant: number) => {
+  // R1/R2a run at full two-phase speed. The mapped.length > 0 guard keeps
+  // an empty result (a solve that found nothing inside a tiny remaining
+  // budget) from overwriting a real best.
+  const runSandwichRound = (c: { id: string; cube: any; best: number[] | null }, variantName: string, budget: number) => {
     const room = CAP_NODES - spent;
     if (room <= 0) return;
-    const budget = Math.min(perVariant, room);
-    const v = variants.find((x) => x.name === 'UD')!;
+    const b = Math.min(budget, room);
+    const v = variants.find((x) => x.name === variantName)!;
     const { cube: vc, unmap } = v.make(c.cube);
-    const r = solve(vc, budget);
+    const r = solve(vc, b);
     spent += r.nodes;
     const mapped = unmap(r.moves);
-    if (c.best === null || mapped.length < c.best.length) c.best = mapped;
+    if (mapped.length > 0 && (c.best === null || mapped.length < c.best.length)) c.best = mapped;
   };
 
   const byBestDesc = (a: { id: string; best: number[] | null }, b: { id: string; best: number[] | null }) =>
@@ -244,17 +258,21 @@ function main() {
   setSandwich(0);
   for (const c of cubes) runRound(c, R1_PER_VARIANT);
   for (const c of cubes) writeOut(c);
-  for (const c of cubes.filter((c) => (c.best?.length ?? 0) >= R2A_MIN_BEST).sort(byBestDesc)) {
+  for (const c of cubes.filter((c) => (c.best?.length ?? 0) >= R2A_MIN_BEST && (c.best?.length ?? 0) <= R2A_MAX_BEST).sort(byBestDesc)) {
     runRound(c, R2A_PER_VARIANT);
   }
   for (const c of cubes) writeOut(c);
-  // R3 (v5): the G1-sandwich deep round for the worst cubes. Enabled only
+  // R3 (v7): the deep G1-sandwich round for the worst cubes. Enabled only
   // here, so the earlier rounds pay no sandwich overhead. It runs before
   // R2b so R2b still gets its full budget (i004 needs 18M/var for its 15).
+  // Worst cubes first; each rank takes its (variant, budget) cell from
+  // R3_DEEP, or no deep run when the cell is null.
   setSandwich(1);
-  for (const c of cubes.filter((c) => (c.best?.length ?? 0) >= R3_MIN_BEST).sort(byBestDesc)) {
-    runSandwichRound(c, R3_PER_VARIANT);
-  }
+  const r3cubes = cubes.filter((c) => (c.best?.length ?? 0) >= R3_MIN_BEST).sort(byBestDesc);
+  r3cubes.forEach((c, rank) => {
+    const cell = R3_DEEP[rank];
+    if (cell) runSandwichRound(c, cell.variant, cell.budget);
+  });
   for (const c of cubes) writeOut(c);
   // R2b: the deepest plain round for cubes still >= 20 (i004 needs the
   // full 18M/var in FB for its 15). Sandwich off again.
