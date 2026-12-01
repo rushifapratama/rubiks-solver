@@ -972,7 +972,7 @@ impl<'a> Search<'a> {
     }
 
 
-    fn dfs1<const SW: bool>(&mut self, depth: i32, t: u32, f: u32, s: u32, d1lim: i32) {
+    fn dfs1<const SW: bool>(&mut self, depth: i32, t: u32, f: u32, s: u32, d1lim: i32, h_in: i32) {
         if self.aborted {
             return;
         }
@@ -1002,7 +1002,7 @@ impl<'a> Search<'a> {
         if depth >= d1lim {
             return;
         }
-        let h = self.tables.h1(t, f, s);
+        let h = if h_in >= 0 { h_in } else { self.tables.h1(t, f, s) };
         if depth + h > d1lim {
             return;
         }
@@ -1048,18 +1048,31 @@ impl<'a> Search<'a> {
             order[n_cand] = m as u8;
             n_cand += 1;
         }
-        for i in 1..n_cand {
-            let key = order[i];
-            let kh = child_h[i];
-            let mut k = i as i32 - 1;
-            while k >= 0 && child_h[k as usize] > kh {
-                order[(k + 1) as usize] = order[k as usize];
-                child_h[(k + 1) as usize] = child_h[k as usize];
-                k -= 1;
-            }
-            order[(k + 1) as usize] = key;
-            child_h[(k + 1) as usize] = kh;
+        // Stable counting sort by child_h (h1 values are 0..=9; 16 buckets
+        // cover them with margin). Identical order to the stable insertion
+        // sort it replaces, so search results are unchanged; fewer
+        // instructions and no data-dependent branches per node.
+        let mut cnt = [0usize; 16];
+        for i in 0..n_cand {
+            cnt[child_h[i] as usize] += 1;
         }
+        let mut pos = [0usize; 16];
+        let mut acc = 0usize;
+        for b in 0..16 {
+            pos[b] = acc;
+            acc += cnt[b];
+        }
+        let mut sorder = [0u8; 18];
+        let mut schild = [0i8; 18];
+        for i in 0..n_cand {
+            let b = child_h[i] as usize;
+            let p = pos[b];
+            sorder[p] = order[i];
+            schild[p] = child_h[i];
+            pos[b] = p + 1;
+        }
+        order = sorder;
+        child_h = schild;
         for oi in 0..n_cand {
             let m = order[oi] as usize;
             self.p1_path[depth as usize] = m as u8;
@@ -1069,6 +1082,7 @@ impl<'a> Search<'a> {
                 unsafe { u16at(&self.tables.flip_move, f as usize * 18 + m) } as u32,
                 unsafe { u16at(&self.tables.slice_move, s as usize * 18 + m) } as u32,
                 d1lim,
+                child_h[oi] as i32,
             );
             if self.aborted {
                 return;
@@ -1109,9 +1123,9 @@ impl<'a> Search<'a> {
                 // Dispatch once per depth limit: the plain path runs the
                 // SW=false specialization with the sandwich compiled out.
                 if self.sandwich {
-                    self.dfs1::<true>(0, t0, f0, s0, d1lim);
+                    self.dfs1::<true>(0, t0, f0, s0, d1lim, -1);
                 } else {
-                    self.dfs1::<false>(0, t0, f0, s0, d1lim);
+                    self.dfs1::<false>(0, t0, f0, s0, d1lim, -1);
                 }
                 if !self.best_moves.is_empty() && d1lim + 1 >= self.best_len {
                     break;
